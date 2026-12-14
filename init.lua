@@ -19,7 +19,7 @@ local ACCEPT = table.concat({
 	"application/vnd.docker.distribution.manifest.list.v2+json",
 	"application/vnd.docker.distribution.manifest.v2+json",
 }, ", ")
-local OPTS = { timeout = true, scheme = true }
+local OPTS = { timeout = true, scheme = true, platforms = true, platform = true }
 local SCHEMES = { https = true, http = true }
 
 local function fail(msg)
@@ -114,10 +114,39 @@ end
 
 local MISSING_CODES = { MANIFEST_UNKNOWN = true, NAME_UNKNOWN = true }
 
+-- The config media types that describe an image (and so carry os, architecture and variant).
+local IMAGE_CONFIG = {
+	["application/vnd.oci.image.config.v1+json"] = true,
+	["application/vnd.docker.container.image.v1+json"] = true,
+}
+
+local function media_type_of(res)
+	local ctype = header(res, "content-type")
+	return ctype and ((ctype:match("^([^;]+)") or ctype):gsub("%s+$", ""))
+end
+
+--- Parse "os/architecture[/variant]". Raises on anything else.
+local function parse_platform(s)
+	if type(s) ~= "string" then fail("platform is a string like linux/arm64 or linux/arm/v7") end
+	local os_, arch, variant = s:match("^([a-z0-9]+)/([a-z0-9_]+)/([a-z0-9]+)$")
+	if not os_ then os_, arch = s:match("^([a-z0-9]+)/([a-z0-9_]+)$") end
+	if not os_ then fail("platform is os/architecture[/variant], like linux/arm64 or linux/arm/v7; got " .. string.format("%q", s)) end
+	return { os = os_, architecture = arch, variant = variant }
+end
+
+-- An index entry BuildKit (or a signer) adds beside the images: not a platform.
+local function is_attestation(entry)
+	local ann = entry.annotations or {}
+	local plat = entry.platform or {}
+	return ann["vnd.docker.reference.type"] ~= nil or (plat.os == "unknown" and plat.architecture == "unknown")
+end
+
 --- Ask the registry for ref's manifest. Returns { status = "published", digest, media_type } or
---- { status = "missing" }; any other answer raises, naming the status and the reference.
+--- { status = "missing" }; any other answer raises, naming the status and the reference. With
+--- `platforms`, also `platforms` and `attestations`; with `platform`, "published" only when the image
+--- has it, and `platform_digest`.
 ---@param ref string
----@param opts? { timeout?: string, scheme?: "https"|"http" }
+---@param opts? { timeout?: string, scheme?: "https"|"http", platforms?: boolean, platform?: string }
 function M.manifest(ref, opts)
 	opts = opts or {}
 	for k in pairs(opts) do
@@ -125,78 +154,129 @@ function M.manifest(ref, opts)
 	end
 	local scheme = opts.scheme or "https"
 	if not SCHEMES[scheme] then fail("scheme is https or http; got " .. tostring(scheme)) end
+	local want = opts.platform ~= nil and parse_platform(opts.platform) or nil
 	local timeout = opts.timeout or "30s"
 	local r = M.ref(ref)
-	local url = string.format("%s://%s/v2/%s/manifests/%s", scheme, r.api_host, r.repository, r.reference)
+	local base = string.format("%s://%s/v2/%s", scheme, r.api_host, r.repository)
+	local url = base .. "/manifests/" .. r.reference
 	local headers = { Accept = ACCEPT }
 
-	local function ask(method)
-		local res = (method == "HEAD" and http.head or http.get)(url, { headers = headers, timeout = timeout })
+	local function request(method, target, accept)
+		local h = {}
+		for k, v in pairs(headers) do h[k] = v end
+		if accept then h.Accept = accept end
+		local res = (method == "HEAD" and http.head or http.get)(target, { headers = h, timeout = timeout })
 		if res.status == 401 then
 			local params = challenge(header(res, "www-authenticate"))
 			if not params then
 				fail(string.format("%s answered 401 for %s without a Bearer challenge; credentials aren't supported", r.registry, ref))
 			end
 			headers.Authorization = "Bearer " .. token(params, r, timeout)
-			res = (method == "HEAD" and http.head or http.get)(url, { headers = headers, timeout = timeout })
+			h.Authorization = headers.Authorization
+			res = (method == "HEAD" and http.head or http.get)(target, { headers = h, timeout = timeout })
 		end
 		return res
 	end
 
-	-- HEAD answers digest and type without a body, and Docker Hub doesn't count it against its pull limit.
-	local res = ask("HEAD")
-	if res.status == 200 then
-		local ctype = header(res, "content-type")
-		return {
-			status = "published",
-			digest = header(res, "docker-content-digest"),
-			media_type = ctype and (ctype:match("^([^;]+)") or ctype):gsub("%s+$", ""),
-		}
+	local function refuse(res)
+		if res.status == 404 then return { status = "missing" } end
+		local codes = errors_in(res.body)
+		for _, c in ipairs(codes) do
+			if MISSING_CODES[c] then return { status = "missing" } end
+		end
+		fail(string.format("%s answered %d for %s%s", r.registry, res.status, ref,
+			#codes > 0 and (" (" .. table.concat(codes, ", ") .. ")") or ""))
 	end
-	if res.status == 404 then return { status = "missing" } end
-	-- Anything else: GET once to read the registry's error codes, which some registries use for "unknown".
-	local got = ask("GET")
-	if got.status == 200 then
-		local ctype = header(got, "content-type")
-		return { status = "published", digest = header(got, "docker-content-digest"),
-			media_type = ctype and (ctype:match("^([^;]+)") or ctype):gsub("%s+$", "") }
+
+	if not (opts.platforms or want) then
+		-- HEAD answers digest and type without a body, and Docker Hub doesn't count it against its pull limit.
+		local res = request("HEAD", url)
+		if res.status == 200 then
+			return { status = "published", digest = header(res, "docker-content-digest"), media_type = media_type_of(res) }
+		end
+		if res.status == 404 then return { status = "missing" } end
+		-- Anything else: GET once to read the registry's error codes, which some registries use for "unknown".
+		local got = request("GET", url)
+		if got.status == 200 then
+			return { status = "published", digest = header(got, "docker-content-digest"), media_type = media_type_of(got) }
+		end
+		return refuse(got)
 	end
-	if got.status == 404 then return { status = "missing" } end
-	local codes = errors_in(got.body)
-	for _, c in ipairs(codes) do
-		if MISSING_CODES[c] then return { status = "missing" } end
+
+	-- Platforms need the body: one GET of the manifest, and for a single image, one of its config.
+	local res = request("GET", url)
+	if res.status ~= 200 then return refuse(res) end
+	local m = { status = "published", digest = header(res, "docker-content-digest"), media_type = media_type_of(res),
+		platforms = {}, attestations = {} }
+	local ok, body = pcall(json.decode, res.body)
+	if not ok or type(body) ~= "table" then fail(r.registry .. " answered a manifest for " .. ref .. " that isn't JSON") end
+	if type(body.manifests) == "table" then
+		for _, entry in ipairs(body.manifests) do
+			local item = { digest = entry.digest, media_type = entry.mediaType }
+			if is_attestation(entry) then
+				item.reference = (entry.annotations or {})["vnd.docker.reference.digest"]
+				m.attestations[#m.attestations + 1] = item
+			elseif type(entry.platform) == "table" then
+				item.os, item.architecture, item.variant = entry.platform.os, entry.platform.architecture, entry.platform.variant
+				m.platforms[#m.platforms + 1] = item
+			end
+		end
+	elseif type(body.config) == "table" and IMAGE_CONFIG[body.config.mediaType] then
+		local blob = request("GET", base .. "/blobs/" .. body.config.digest, body.config.mediaType)
+		if blob.status ~= 200 then
+			fail(string.format("%s answered %d for the config of %s", r.registry, blob.status, ref))
+		end
+		local cok, config = pcall(json.decode, blob.body)
+		if cok and type(config) == "table" and config.os then
+			m.platforms[1] = { os = config.os, architecture = config.architecture, variant = config.variant,
+				digest = m.digest, media_type = m.media_type }
+		end
 	end
-	fail(string.format("%s answered %d for %s%s", r.registry, got.status, ref,
-		#codes > 0 and (" (" .. table.concat(codes, ", ") .. ")") or ""))
+
+	if want then
+		for _, p in ipairs(m.platforms) do
+			if p.os == want.os and p.architecture == want.architecture
+				and (want.variant == nil or p.variant == want.variant) then
+				m.platform_digest = p.digest
+				return m
+			end
+		end
+		return { status = "missing", digest = m.digest, media_type = m.media_type, platforms = m.platforms, attestations = m.attestations }
+	end
+	return m
 end
 
---- Wait until ref is published and return its manifest. "Missing" is not yet; anything that raises
---- in `manifest` (a 401 without a challenge, a 500, a bad reference) raises at once.
+--- Wait until ref is published (with `platform`, until it has that platform) and return its manifest.
+--- "Missing" is not yet; anything that raises in `manifest` (a 401 without a challenge, a 500, a bad
+--- reference or platform) raises at once.
 ---@param ref string
----@param opts? { timeout?: string, every?: string, message?: string, scheme?: "https"|"http" }
+---@param opts? { timeout?: string, every?: string, message?: string, scheme?: "https"|"http", platform?: string, platforms?: boolean }
 function M.wait_for(ref, opts)
 	opts = opts or {}
 	local fatal, found
+	local ask = { scheme = opts.scheme, platform = opts.platform, platforms = opts.platforms }
 	prova.retry(function()
-		local ok, m = pcall(M.manifest, ref, { scheme = opts.scheme })
+		local ok, m = pcall(M.manifest, ref, ask)
 		if not ok then fatal = m; return true end
 		if m.status == "published" then found = m; return true end
 		return false
 	end, { timeout = opts.timeout or "5m", every = opts.every or "5s",
-		message = opts.message or (ref .. " was not published in time") })
+		message = opts.message or (ref .. (opts.platform and (" for " .. opts.platform) or "") .. " was not published in time") })
 	if fatal then error(fatal, 0) end
 	return found
 end
 
---- A `prova.remind` condition: due once ref is published, saying its digest.
+--- A `prova.remind` condition: due once ref is published (with `platform`, once it has that
+--- platform), saying its digest.
 ---@param ref string
----@param opts? { scheme?: "https"|"http" }
+---@param opts? { scheme?: "https"|"http", platform?: string }
 ---@return fun(): string|false
 function M.published(ref, opts)
 	return function()
 		local m = M.manifest(ref, opts)
 		if m.status ~= "published" then return false end
-		return ref .. " is published as " .. tostring(m.digest)
+		return ref .. (opts and opts.platform and (" for " .. opts.platform) or "") .. " is published as "
+			.. tostring(m.platform_digest or m.digest)
 	end
 end
 
