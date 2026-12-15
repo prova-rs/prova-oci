@@ -1,0 +1,22 @@
+# One manifest, two hats: this package exports the `oci` namespace ([package]) and runs its own
+# proofs (a suite). Author it in init.lua; prove it in proofs/; ship both together.
+[package]
+name        = "oci"
+description = "OCI registries — is an image or artifact published, wait until it is, plain HTTP"
+license     = "MIT"
+
+# The range of prova versions this package is built against; a consumer is checked against it.
+[requires]
+prova = ">= 0.30.18"
+
+# Resolve THIS package from its own directory, so the self-tests can `require("oci")` exactly as a
+# consumer would. A CONSUMER instead pins it by source — a released tag:
+#   oci = { git = "https://github.com/prova-rs/prova-oci", tag = "v1" }
+[dependencies]
+oci = { path = "." }
+
+# The design docs are the spec: each normative sentence in docs/design/ carries a `<!-- claim: id -->`
+# anchor, and each proof names the claims it proves with `covers`.
+[[specs.source]]
+type = "directory"
+path = "docs/design"
